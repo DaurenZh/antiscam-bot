@@ -1,3 +1,6 @@
+import { z } from 'zod'
+import { callPath, requestJson, turnSchema } from './calls'
+
 const sampleRate = 16_000
 export const maxRecordingSeconds = 12
 
@@ -41,47 +44,20 @@ export async function toSpeechWav(recording: Blob) {
   return new Blob([wav], { type: 'audio/wav' })
 }
 
-export interface VoiceTurn {
-  transcript: string
-  reply: string
-  reply_audio_base64: string
-}
+const voiceTurnSchema = z.object({
+  reply_audio_base64: z.string(),
+  turn: turnSchema,
+})
 
-function isVoiceTurn(value: unknown): value is VoiceTurn {
-  return typeof value === 'object' && value !== null &&
-    'transcript' in value && typeof value.transcript === 'string' &&
-    'reply' in value && typeof value.reply === 'string' &&
-    'reply_audio_base64' in value && typeof value.reply_audio_base64 === 'string'
-}
-
-const failureMessages: Readonly<Record<string, string>> = {
-  speech_not_configured: 'Голосовой сервис ещё не настроен. Проверьте настройки Azure Speech на сервере.',
-  no_speech: 'Речь не распознана. Попробуйте сказать короткую фразу на языке звонка.',
-  invalid_audio: 'Не удалось прочитать запись. Попробуйте записать фразу ещё раз.',
-  audio_too_long: 'Запись слишком длинная. Скажите фразу короче.',
-  call_not_found: 'Звонок больше недоступен. Вернитесь в журнал и выберите запись.',
-}
-
-export async function sendVoiceTurn(callId: string, wav: Blob, signal: AbortSignal): Promise<VoiceTurn> {
-  const response = await fetch(`/api/calls/${encodeURIComponent(callId)}/voice-turn`, {
+export function sendVoiceTurn(callId: string, position: number, wav: Blob, signal: AbortSignal) {
+  const query = new URLSearchParams({
+    turn_id: crypto.randomUUID(),
+    expected_turn: String(position),
+  })
+  return requestJson(`${callPath(callId)}/voice-turn?${query}`, voiceTurnSchema, {
     method: 'POST',
     headers: { 'Content-Type': 'audio/wav' },
     body: wav,
     signal,
-  }).catch(() => {
-    throw new Error('Не удалось связаться с сервером. Проверьте подключение и повторите запись.')
   })
-
-  const data: unknown = await response.json().catch(() => null)
-  if (
-    !response.ok &&
-    typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string' &&
-    Object.hasOwn(failureMessages, data.detail)
-  ) {
-    throw new Error(failureMessages[data.detail])
-  }
-  if (!response.ok || !isVoiceTurn(data)) {
-    throw new Error('Голосовой сервис не ответил. Попробуйте записать фразу ещё раз.')
-  }
-  return data
 }

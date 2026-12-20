@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ArrowRight, AudioLines, CircleAlert, List, Plus, RotateCw } from '@lucide/vue'
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import VoicePanel from './VoicePanel.vue'
-import { callClasses, createCall, languages, listCalls } from './calls'
+import { callClasses, createCall, getSession, languages, listCalls, signIn, statusLabels } from './calls'
 import type { Call, CallClass, Language, NewCall } from './calls'
 
 const language = ref<Language>('ru')
@@ -10,6 +10,11 @@ const intendedClass = ref<CallClass>()
 const researcher = ref('')
 const calls = ref<Array<Call>>([])
 const selectedCall = ref<Call>()
+const signedIn = ref<boolean>()
+const password = ref('')
+const sessionError = ref('')
+const signingIn = ref(false)
+const reviewedCount = computed(() => calls.value.filter((call) => call.status === 'reviewed').length)
 const journalHeading = ref<HTMLElement>()
 const loading = ref(true)
 const saving = ref(false)
@@ -21,7 +26,52 @@ let pendingCall: NewCall | undefined
 
 const date = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', year: 'numeric' })
 const time = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' })
-const statusLabels = { created: 'Создан' }
+const actionLabels = {
+  created: 'Начать разговор',
+  active: 'Продолжить',
+  finished: 'Проверить',
+  reviewed: 'Открыть запись',
+}
+
+function updateCall(call: Call) {
+  calls.value = calls.value.map((entry) => entry.id === call.id ? call : entry)
+}
+
+function needSignIn() {
+  signedIn.value = false
+  calls.value = []
+  selectedCall.value = undefined
+}
+
+async function loadSession() {
+  sessionError.value = ''
+  try {
+    const session = await getSession()
+    signedIn.value = session.signed_in
+    if (session.signed_in) {
+      await load()
+    }
+  } catch {
+    sessionError.value = 'Не удалось подключиться к приложению.'
+  }
+}
+
+async function enter() {
+  signingIn.value = true
+  sessionError.value = ''
+  try {
+    const session = await signIn(password.value)
+    password.value = ''
+    signedIn.value = session.signed_in
+    await load()
+    await nextTick()
+    journalHeading.value?.focus()
+  } catch (error) {
+    sessionError.value = error instanceof Error ? error.message : 'Не удалось войти.'
+  } finally {
+    signingIn.value = false
+  }
+}
 
 async function load() {
   loading.value = true
@@ -71,7 +121,11 @@ async function submit() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener('antiscam:sign-in-required', needSignIn)
+  void loadSession()
+})
+onBeforeUnmount(() => window.removeEventListener('antiscam:sign-in-required', needSignIn))
 
 async function closeVoicePanel() {
   const callId = selectedCall.value?.id
@@ -95,17 +149,37 @@ async function closeVoicePanel() {
   </header>
 
   <main class="shell main">
+    <div v-if="signedIn === undefined" class="journal-state">
+      <template v-if="sessionError">
+        <p role="alert">{{ sessionError }}</p>
+        <button type="button" class="inline-action" @click="loadSession">Подключиться снова</button>
+      </template>
+      <p v-else role="status">Подключаемся к приложению…</p>
+    </div>
+    <section v-else-if="!signedIn" class="control-surface sign-in" aria-labelledby="sign-in-title">
+      <h1 id="sign-in-title">Вход в журнал</h1>
+      <form @submit.prevent="enter">
+        <div class="field">
+          <label for="workspace-password">Общий пароль команды</label>
+          <input id="workspace-password" v-model="password" class="text-input"
+            type="password" autocomplete="current-password" maxlength="512" required />
+        </div>
+        <button class="primary" type="submit" :disabled="signingIn">{{ signingIn ? 'Входим…' : 'Войти' }}</button>
+        <p v-if="sessionError" class="form-message error" role="alert">{{ sessionError }}</p>
+      </form>
+    </section>
     <VoicePanel
-      v-if="selectedCall"
+      v-else-if="selectedCall"
       :key="selectedCall.id"
-      :call="selectedCall"
+      :call-id="selectedCall.id"
+      @updated="updateCall"
       @close="closeVoicePanel"
     />
     <template v-else>
       <div class="page-heading">
         <div>
           <h1>Тестовые звонки</h1>
-          <p>Создавайте сессии и проводите голосовые тесты на трёх языках.</p>
+          <p>Проводите разговоры на трёх языках и проверяйте транскрипты.</p>
         </div>
         <a class="inline-action jump-new" href="#new-call-title">
           <Plus :size="17" aria-hidden="true" /> Новый звонок
@@ -136,7 +210,7 @@ async function closeVoicePanel() {
           <div v-if="!loading && !listError && !calls.length" class="empty">
             <List :size="22" :stroke-width="1.65" aria-hidden="true" />
             <h3>Пока нет звонков</h3>
-            <p>Создайте звонок, чтобы открыть голосовой тест.</p>
+            <p>Создайте звонок, чтобы начать разговор.</p>
           </div>
 
           <div v-if="calls.length">
@@ -177,14 +251,19 @@ async function closeVoicePanel() {
                     :id="`voice-${call.id}`"
                     type="button"
                     class="inline-action voice-link"
-                    :aria-label="`Голосовой тест: ${call.researcher}, ${languages[call.language]}, ${date.format(new Date(call.created_at))}, ${time.format(new Date(call.created_at))}`"
+                    :aria-label="`${actionLabels[call.status]} · ${call.researcher}, ${languages[call.language]}, ${date.format(new Date(call.created_at))}, ${time.format(new Date(call.created_at))}`"
                     @click="selectedCall = call"
                   >
-                    Голосовой тест <ArrowRight :size="14" aria-hidden="true" />
+                    {{ actionLabels[call.status] }} <ArrowRight :size="14" aria-hidden="true" />
                   </button>
                 </div>
               </li>
             </ul>
+          </div>
+          <div v-if="reviewedCount" class="journal-export">
+            <p>Экспорт проверенных звонков</p>
+            <a class="inline-action" href="/api/calls/export/jsonl" download>JSONL</a>
+            <a class="inline-action" href="/api/calls/export/csv" download>CSV</a>
           </div>
         </section>
 

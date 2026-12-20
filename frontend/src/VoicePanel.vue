@@ -1,28 +1,33 @@
 <script setup lang="ts">
-import { ArrowLeft, AudioLines, Mic, Square } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { callClasses, languages } from './calls'
-import type { Call } from './calls'
+import { ArrowLeft, AudioLines, Mic, PhoneOff, Square } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import ReviewPanel from './ReviewPanel.vue'
+import { callClasses, clock, finishCall, getCall, languages, maxTurns } from './calls'
+import type { CallDetail } from './calls'
 import { maxRecordingSeconds, sendVoiceTurn, toSpeechWav } from './voice'
-import type { VoiceTurn } from './voice'
 
-const { call } = defineProps<{ call: Call }>()
-defineEmits<{ close: [] }>()
+const { callId } = defineProps<{ callId: string }>()
+const emit = defineEmits<{ close: []; updated: [call: CallDetail] }>()
+
+const call = ref<CallDetail>()
+const loading = ref(true)
+const loadError = ref('')
+const finishing = ref(false)
 
 const heading = ref<HTMLElement>()
 const audioPlayer = ref<HTMLAudioElement>()
 const state = ref<'idle' | 'permission' | 'recording' | 'processing'>('idle')
 const error = ref('')
-const result = ref<VoiceTurn>()
+const replyAudio = ref('')
+const feedback = ref('')
 const secondsLeft = ref(maxRecordingSeconds)
 const timer = computed(() => `00:${String(secondsLeft.value).padStart(2, '0')}`)
-const replyAudio = computed(() => result.value ? `data:audio/wav;base64,${result.value.reply_audio_base64}` : undefined)
 const status = computed(() => {
   switch (state.value) {
     case 'permission': return 'Ожидаем доступ к микрофону…'
     case 'recording': return 'Микрофон включён. Говорите.'
     case 'processing': return 'Распознаём фразу и готовим ответ…'
-    case 'idle': return result.value ? 'Голосовой ответ готов.' : ''
+    case 'idle': return feedback.value
   }
 })
 
@@ -31,6 +36,40 @@ let recorder: MediaRecorder | undefined
 let stream: MediaStream | undefined
 let stopTimer: number | undefined
 let countdownTimer: number | undefined
+
+function updateCall(detail: CallDetail) {
+  call.value = detail
+  emit('updated', detail)
+}
+
+async function load() {
+  loading.value = true
+  loadError.value = ''
+  try {
+    updateCall(await getCall(callId, lifetime.signal))
+  } catch (error_) {
+    if (!lifetime.signal.aborted) {
+      loadError.value = error_ instanceof Error ? error_.message : 'Не удалось открыть звонок.'
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+async function finish() {
+  finishing.value = true
+  error.value = ''
+  audioPlayer.value?.pause()
+  try {
+    updateCall(await finishCall(callId))
+    await nextTick()
+    heading.value?.focus()
+  } catch (error_) {
+    error.value = error_ instanceof Error ? error_.message : 'Не удалось завершить звонок.'
+  } finally {
+    finishing.value = false
+  }
+}
 
 function releaseMicrophone() {
   window.clearTimeout(stopTimer)
@@ -48,7 +87,8 @@ function stopRecording() {
 }
 
 async function processRecording(recording: Blob) {
-  if (lifetime.signal.aborted) {
+  const current = call.value
+  if (lifetime.signal.aborted || !current) {
     return
   }
   releaseMicrophone()
@@ -60,10 +100,35 @@ async function processRecording(recording: Blob) {
     } catch {
       throw new Error('Не удалось прочитать запись. Попробуйте записать фразу ещё раз.')
     }
-    result.value = await sendVoiceTurn(call.id, wav, lifetime.signal)
+    const result = await sendVoiceTurn(callId, current.turns.length, wav, lifetime.signal)
+    updateCall({
+      ...current,
+      status: 'active',
+      started_at: current.started_at ?? result.turn.caller_started_at,
+      turns: [...current.turns, result.turn],
+    })
+    replyAudio.value = result.reply_audio_base64 ? `data:audio/wav;base64,${result.reply_audio_base64}` : ''
+    feedback.value = replyAudio.value ? 'Реплики сохранены.' : 'Текст сохранён. Озвучивание ответа недоступно.'
+    await nextTick()
+    if (audioPlayer.value) {
+      void audioPlayer.value.play().catch(() => {
+        if (!lifetime.signal.aborted && state.value === 'idle' && replyAudio.value) {
+          feedback.value = 'Реплики сохранены. Нажмите «Воспроизвести», чтобы услышать ответ.'
+        }
+      })
+    }
   } catch (error_) {
     if (!lifetime.signal.aborted) {
       error.value = error_ instanceof Error ? error_.message : 'Не удалось обработать запись.'
+      try {
+        const latest = await getCall(callId, lifetime.signal)
+        if (latest.turns.length > current.turns.length) {
+          feedback.value = 'Последние реплики загружены из журнала.'
+        }
+        updateCall(latest)
+      } catch {
+        // The original error remains visible while the server is unreachable.
+      }
     }
   } finally {
     state.value = 'idle'
@@ -71,7 +136,7 @@ async function processRecording(recording: Blob) {
 }
 
 async function startRecording() {
-  if (state.value !== 'idle') {
+  if (state.value !== 'idle' || !call.value || call.value.ended_at || finishing.value) {
     return
   }
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -81,7 +146,8 @@ async function startRecording() {
 
   error.value = ''
   audioPlayer.value?.pause()
-  result.value = undefined
+  replyAudio.value = ''
+  feedback.value = ''
   state.value = 'permission'
   try {
     const microphone = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } })
@@ -100,7 +166,9 @@ async function startRecording() {
       }
     })
     recording.addEventListener('stop', () => {
-      recorder = undefined
+      if (recorder === recording) {
+        recorder = undefined
+      }
       if (!failed) {
         void processRecording(new Blob(chunks, { type: recording.mimeType }))
       }
@@ -136,6 +204,7 @@ function toggleRecording() {
 }
 
 onMounted(() => {
+  void load()
   heading.value?.focus({ preventScroll: true })
   heading.value?.scrollIntoView({ block: 'nearest' })
 })
@@ -150,48 +219,49 @@ onBeforeUnmount(() => {
 
 <template>
   <section aria-labelledby="voice-title">
-    <button type="button" class="inline-action back-link" @click="$emit('close')">
+    <button type="button" class="inline-action back-link" @click="emit('close')">
       <ArrowLeft :size="17" aria-hidden="true" /> К журналу
     </button>
 
     <div class="page-heading voice-heading">
-      <h1 id="voice-title" ref="heading" tabindex="-1">Голосовой тест</h1>
-      <dl class="call-details">
+      <h1 id="voice-title" ref="heading" tabindex="-1">{{ call?.ended_at ? 'Запись звонка' : 'Тестовый звонок' }}</h1>
+      <dl v-if="call" class="call-details">
         <div><dt>Язык</dt><dd :lang="call.language">{{ languages[call.language] }}</dd></div>
-        <div><dt>Класс</dt><dd>{{ callClasses[call.intended_class] }}</dd></div>
+        <div><dt>Предполагаемый класс</dt><dd>{{ callClasses[call.intended_class] }}</dd></div>
         <div><dt>Исследователь</dt><dd>{{ call.researcher }}</dd></div>
       </dl>
     </div>
 
-    <div class="workbench">
-      <section class="journal transcript" aria-labelledby="transcript-title" :aria-busy="state === 'processing'">
-        <div class="journal-heading"><h2 id="transcript-title">Транскрипт</h2></div>
-        <div v-if="!result" class="empty">
+    <p v-if="loading" role="status">Загружаем звонок…</p>
+    <div v-else-if="loadError" class="journal-state journal-error">
+      <p role="alert">{{ loadError }}</p>
+      <button type="button" class="inline-action" @click="load">Загрузить снова</button>
+    </div>
+    <ReviewPanel v-else-if="call?.ended_at" :call="call" @updated="updateCall" />
+
+    <div v-else-if="call" class="workbench active-call">
+      <section class="journal transcript" aria-labelledby="transcript-title">
+        <div class="journal-heading">
+          <h2 id="transcript-title">Транскрипт</h2>
+          <span v-if="call.turns.length" class="count">Реплик <strong>{{ call.turns.length * 2 }}</strong></span>
+        </div>
+        <div v-if="!call.turns.length" class="empty">
           <AudioLines :size="24" :stroke-width="1.65" aria-hidden="true" />
-          <h3>{{ state === 'processing' ? 'Готовим транскрипт' : 'Здесь появятся реплики' }}</h3>
-          <p v-if="state !== 'processing'">Запишите фразу, чтобы увидеть текст и ответ бота.</p>
+          <h3>Начните разговор</h3>
+          <p>Запишите фразу. Ответ бота появится рядом с распознанным текстом.</p>
         </div>
 
         <dl v-else class="voice-transcript">
-          <div>
-            <dt>Звонящий</dt>
-            <dd :lang="call.language">{{ result.transcript }}</dd>
-          </div>
-          <div>
-            <dt>Бот</dt>
-            <dd>
-              <span :lang="call.language">{{ result.reply }}</span>
-              <audio
-                v-if="replyAudio"
-                ref="audioPlayer"
-                :src="replyAudio"
-                class="reply-audio"
-                aria-label="Голосовой ответ бота"
-                controls
-                autoplay
-              ></audio>
-            </dd>
-          </div>
+          <template v-for="turn in call.turns" :key="turn.id">
+            <div>
+              <dt>Звонящий <time :datetime="turn.caller_started_at">{{ clock.format(new Date(turn.caller_started_at)) }}</time></dt>
+              <dd :lang="call.language">{{ turn.transcript }}</dd>
+            </div>
+            <div>
+              <dt>Бот <time :datetime="turn.bot_started_at">{{ clock.format(new Date(turn.bot_started_at)) }}</time></dt>
+              <dd :lang="call.language">{{ turn.reply }}</dd>
+            </div>
+          </template>
         </dl>
       </section>
 
@@ -199,25 +269,37 @@ onBeforeUnmount(() => {
         <h2 id="microphone-title">Микрофон</h2>
         <div class="record-limit" :class="{ 'is-recording': state === 'recording' }">
           <span class="record-limit-value">{{ state === 'recording' ? timer : `00:${maxRecordingSeconds}` }}</span>
-          <span class="record-limit-label">{{ state === 'recording' ? 'До конца записи' : 'Лимит записи' }}</span>
+          <span class="record-limit-label">{{ state === 'recording' ? 'До конца записи' : 'На одну реплику' }}</span>
         </div>
-        <p v-if="state === 'idle' && !result" class="voice-instructions">
-          Произнесите одну короткую фразу на языке звонка.
+        <p v-if="call.turns.length >= maxTurns" class="voice-instructions">Лимит реплик достигнут. Завершите звонок.</p>
+        <p v-else-if="!call.turns.length && state === 'idle'" class="voice-instructions">
+          Говорите на языке звонка и используйте вымышленные данные.
         </p>
 
         <button
           class="primary"
           :class="{ recording: state === 'recording' }"
           type="button"
-          :disabled="state === 'permission' || state === 'processing'"
+          :disabled="state === 'permission' || state === 'processing' || finishing || call.turns.length >= maxTurns"
           @click="toggleRecording"
         >
           <Square v-if="state === 'recording'" :size="16" aria-hidden="true" />
           <Mic v-else :size="17" aria-hidden="true" />
-          {{ state === 'recording' ? 'Остановить запись' : result ? 'Записать ещё раз' : 'Записать фразу' }}
+          {{ state === 'recording' ? 'Остановить запись' : call.turns.length ? 'Записать следующую фразу' : 'Записать фразу' }}
         </button>
         <p class="form-message" role="status">{{ status }}</p>
         <p v-if="error" class="form-message error" role="alert">{{ error }}</p>
+        <audio v-if="replyAudio" ref="audioPlayer" :src="replyAudio" class="reply-audio"
+          aria-label="Последний голосовой ответ бота" controls></audio>
+        <button
+          v-if="call.turns.length"
+          class="secondary finish-call"
+          type="button"
+          :disabled="state !== 'idle' || finishing"
+          @click="finish"
+        >
+          <PhoneOff :size="16" aria-hidden="true" /> {{ finishing ? 'Завершаем…' : 'Завершить звонок' }}
+        </button>
       </section>
     </div>
   </section>

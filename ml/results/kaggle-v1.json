@@ -1,0 +1,92 @@
+{
+  "source": "https://www.kaggle.com/datasets/teeconnie/scam-and-non-scam-call-conversation-dataset",
+  "dataset_version": 1,
+  "archive_sha256": "34746f3aeb21a70c03bf0af12ce30f365d9c6342c92e703650940f013f1c7fd5",
+  "language": "en",
+  "scikit_learn": "1.6.1",
+  "raw_counts": {
+    "legitimate": 400,
+    "fraud": 400
+  },
+  "unique_counts": {
+    "legitimate": 400,
+    "fraud": 394
+  },
+  "grouping": {
+    "character_ngram_cosine_threshold": 0.6,
+    "groups": 683,
+    "largest_group": 13
+  },
+  "evaluation": {
+    "method": "StratifiedGroupKFold out-of-fold",
+    "seed": 42,
+    "fold_metrics": [
+      {
+        "train": 625,
+        "test": 169,
+        "macro_f1": 0.9941
+      },
+      {
+        "train": 640,
+        "test": 154,
+        "macro_f1": 1.0
+      },
+      {
+        "train": 637,
+        "test": 157,
+        "macro_f1": 1.0
+      },
+      {
+        "train": 644,
+        "test": 150,
+        "macro_f1": 0.9933
+      },
+      {
+        "train": 630,
+        "test": 164,
+        "macro_f1": 0.9939
+      }
+    ],
+    "confusion_matrix_label_order": [
+      "legitimate",
+      "fraud"
+    ],
+    "confusion_matrix": [
+      [
+        399,
+        1
+      ],
+      [
+        2,
+        392
+      ]
+    ],
+    "metrics": {
+      "legitimate": {
+        "precision": 0.9950124688279302,
+        "recall": 0.9975,
+        "f1-score": 0.9962546816479401,
+        "support": 400.0
+      },
+      "fraud": {
+        "precision": 0.9974554707379135,
+        "recall": 0.9949238578680203,
+        "f1-score": 0.9961880559085133,
+        "support": 394.0
+      },
+      "accuracy": 0.9962216624685138,
+      "macro avg": {
+        "precision": 0.9962339697829219,
+        "recall": 0.9962119289340101,
+        "f1-score": 0.9962213687782266,
+        "support": 794.0
+      },
+      "weighted avg": {
+        "precision": 0.9962247392971159,
+        "recall": 0.9962216624685138,
+        "f1-score": 0.9962216205127585,
+        "support": 794.0
+      }
+    }
+  }
+}
